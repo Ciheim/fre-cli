@@ -1,5 +1,5 @@
 import tarfile
-from contextlib import nullcontext
+import os
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -61,18 +61,120 @@ def test_acquire_lock_reports_contention(tmp_path, monkeypatch):
     assert acquired["timeout"] == output_stager.LOCK_TIMEOUT_SECONDS
 
 
-#def test_output_stager_cli_creates_archive(tmp_path, monkeypatch):
-#    work_dir = tmp_path / "work"
-#    arch_dir = tmp_path / "archive"
-#    work_dir.mkdir()
-#    arch_dir.mkdir()
-#    (work_dir / "input.txt").write_text("staged output")
-#    monkeypatch.setattr(output_stager, "acquire_lock", lambda _: nullcontext())
-#
-#    result = CliRunner().invoke(
-#        output_stager.outputStager,
-#        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
-#    )
-#
-#    assert result.exit_code == 0, result.output
-#    assert (arch_dir / "archive.tar").is_file()
+def test_output_stager_cli_creates_archive(tmp_path):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    work_dir.mkdir()
+    arch_dir.mkdir()
+    (work_dir / "input.txt").write_text("staged output")
+
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (arch_dir / "archive.tar").is_file()
+
+
+@pytest.mark.parametrize("invalid_dir", ["work", "archive"])
+def test_output_stager_rejects_non_directory(tmp_path, invalid_dir):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    for path in (work_dir, arch_dir):
+        if path.name == invalid_dir:
+            path.touch()
+        else:
+            path.mkdir()
+
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code != 0
+    assert f"Error: The pathname '{tmp_path / invalid_dir}' is not a directory" in result.output
+
+
+def test_output_stager_rejects_unwritable_archive_directory(tmp_path, monkeypatch):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    work_dir.mkdir()
+    arch_dir.mkdir()
+    real_access = os.access
+
+    def access(path, mode):
+        if path == arch_dir and mode == (os.W_OK | os.X_OK):
+            return False
+        return real_access(path, mode)
+
+    monkeypatch.setattr(output_stager.os, "access", access)
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code != 0
+    assert f"Error: The directory '{arch_dir}' must be writable and accessible" in result.output
+    assert not (arch_dir / "archive.tar").exists()
+
+
+def test_output_stager_reports_lock_failure(tmp_path, monkeypatch):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    work_dir.mkdir()
+    arch_dir.mkdir()
+
+    def fail_lock(*args, **kwargs):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(output_stager, "FileLock", fail_lock)
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code != 0
+    assert "Error: Failed to acquire lock" in result.output
+    assert "permission denied" in result.output
+
+
+def test_output_stager_reports_archive_failure(tmp_path, monkeypatch):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    work_dir.mkdir()
+    arch_dir.mkdir()
+
+    def fail_open(*args, **kwargs):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(output_stager.tarfile, "open", fail_open)
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code != 0
+    assert "Error: Failed to create TAR archive: permission denied" in result.output
+
+
+def test_output_stager_reports_interrupt(tmp_path, monkeypatch):
+    work_dir = tmp_path / "work"
+    arch_dir = tmp_path / "archive"
+    work_dir.mkdir()
+    arch_dir.mkdir()
+    requeued = []
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(output_stager, "create_tar_archive", interrupt)
+    monkeypatch.setattr(output_stager, "requeue_slurm_job", lambda: requeued.append(True))
+    result = CliRunner().invoke(
+        output_stager.outputStager,
+        ["--mode", "history", "experiment", str(work_dir), str(arch_dir)],
+    )
+
+    assert result.exit_code == 130
+    assert "Error: Output staging interrupted." in result.output
+    assert requeued == [True]

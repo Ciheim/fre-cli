@@ -76,7 +76,13 @@ def setup_run_context(verbose: bool = False) -> RunContext:
     return RunContext()
 
 
-def validate_path(path_value: str | Path, *, must_be_file: bool = False) -> Path:
+def validate_path(
+    path_value: str | Path,
+    *,
+    must_be_file: bool = False,
+    must_be_dir: bool = False,
+    must_be_writable: bool = False,
+) -> Path:
     """Validate that a path exists and is accessible."""
     path = Path(path_value)
 
@@ -88,9 +94,19 @@ def validate_path(path_value: str | Path, *, must_be_file: bool = False) -> Path
         fre_logger.error("*ERROR*: The pathname '%s' exists, but it's not a file", path)
         raise click.ClickException(f"The pathname '{path}' exists, but it's not a file")
 
+    if must_be_dir and not path.is_dir():
+        fre_logger.error("*ERROR*: The pathname '%s' is not a directory", path)
+        raise click.ClickException(f"The pathname '{path}' is not a directory")
+
     if not os.access(path, os.R_OK):
         fre_logger.error("*ERROR*: The pathname '%s' must be readable", path)
         raise click.ClickException(f"The pathname '{path}' must be readable")
+
+    if must_be_writable and not os.access(path, os.W_OK | os.X_OK):
+        fre_logger.error("*ERROR*: The directory '%s' must be writable and accessible", path)
+        raise click.ClickException(
+            f"The directory '{path}' must be writable and accessible"
+        )
 
     return path
 
@@ -122,8 +138,8 @@ def acquire_lock(lock_target: Path) -> Iterator[None]:
     """Acquire and release a file lock using Python's filelock package."""
 
     lock_file = Path(f"{lock_target}.lock")
-    lock = FileLock(lock_file)
     try:
+        lock = FileLock(lock_file)
         lock.acquire(timeout=LOCK_TIMEOUT_SECONDS)
     except Timeout as exc:
         fre_logger.error(
@@ -132,6 +148,10 @@ def acquire_lock(lock_target: Path) -> Iterator[None]:
         )
         raise click.ClickException(
             f"The target '{lock_target}' is locked by another process"
+        ) from exc
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to acquire lock '{lock_file}': {exc}"
         ) from exc
 
     try:
@@ -152,8 +172,8 @@ def outputStager(mode, verbose, exp_name, work_dir, arch_dir):
     """Stage output files for post-processing."""
     setup_run_context(verbose=verbose)
 
-    work_dir_path = validate_path(work_dir)
-    arch_dir_path = validate_path(arch_dir)
+    work_dir_path = validate_path(work_dir, must_be_dir=True)
+    arch_dir_path = validate_path(arch_dir, must_be_dir=True, must_be_writable=True)
 
     lock_target = work_dir_path / f"{exp_name}.{mode}"
     try:
@@ -164,4 +184,5 @@ def outputStager(mode, verbose, exp_name, work_dir, arch_dir):
         # then requeue if under Slurm (mirrors tcsh CATCH_SIGINT).
         fre_logger.warning("Interrupt received; requeuing if under Slurm.")
         requeue_slurm_job()
-        sys.exit(130)
+        click.echo("Error: Output staging interrupted.", err=True)
+        raise click.exceptions.Exit(130)
